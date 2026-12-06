@@ -1,0 +1,117 @@
+pipeline {
+    agent any
+
+    // Uncomment and match your Jenkins Global Tool Configuration if Node 20+ is not on the system PATH:
+    // tools {
+    //     nodejs 'NodeJS-20'
+    // }
+
+    environment {
+        CI = 'true'
+        PLAYWRIGHT_HTML_OPEN = 'never'
+    }
+
+    parameters {
+        choice(
+            name: 'PROJECT',
+            choices: [
+                'All Projects',
+                'Saucedemo_POM_Pattern',
+                'PracticeTest_POM_Pattern',
+                'OHRM_POM_Pattern'
+            ],
+            description: 'Select the Playwright project folder to run'
+        )
+        choice(
+            name: 'BROWSER',
+            choices: ['chromium', 'firefox', 'webkit'],
+            description: 'Select browser to run Playwright tests'
+        )
+        booleanParam(
+            name: 'FORCE_INSTALL',
+            defaultValue: false,
+            description: 'Force clean npm ci and Playwright browser install even if already cached'
+        )
+    }
+
+    stages {
+        stage('Install Dependencies') {
+            steps {
+                script {
+                    def projects = params.PROJECT == 'All Projects'
+                        ? ['Saucedemo_POM_Pattern', 'PracticeTest_POM_Pattern', 'OHRM_POM_Pattern']
+                        : [params.PROJECT]
+
+                    projects.each { project ->
+                        dir(project) {
+                            def depsUpToDate = !params.FORCE_INSTALL && (bat(
+                                script: '@node -e "const fs=require(\'fs\'),c=require(\'crypto\');const h=c.createHash(\'sha256\').update(fs.readFileSync(\'package-lock.json\')).digest(\'hex\');const m=\'node_modules/.lock-sha256\';process.exit(fs.existsSync(\'node_modules/@playwright/test\')&&fs.existsSync(m)&&fs.readFileSync(m,\'utf8\').trim()===h?0:1)"',
+                                returnStatus: true
+                            ) == 0)
+
+                            if (depsUpToDate) {
+                                echo "${project}: dependencies unchanged, skipping npm ci."
+                            } else {
+                                bat 'npm ci --prefer-offline --no-audit --no-fund'
+                                bat '@node -e "const fs=require(\'fs\'),c=require(\'crypto\');fs.writeFileSync(\'node_modules/.lock-sha256\',c.createHash(\'sha256\').update(fs.readFileSync(\'package-lock.json\')).digest(\'hex\'))"'
+                            }
+                        }
+                    }
+
+                    // All three projects share Playwright 1.65.2 and use the same global browser cache.
+                    dir(projects[0]) {
+                        def browserInstalled = !params.FORCE_INSTALL && (bat(
+                            script: "@node -e \"const fs=require('fs'),pw=require('playwright');process.exit(fs.existsSync(pw['${params.BROWSER}'].executablePath())?0:1)\"",
+                            returnStatus: true
+                        ) == 0)
+
+                        if (browserInstalled) {
+                            echo "Playwright ${params.BROWSER} is already installed, skipping install."
+                        } else {
+                            bat "npx playwright install ${params.BROWSER}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Run Playwright Tests') {
+            steps {
+                script {
+                    // Remove stale JUnit XML from previous builds so unselected projects cannot mark this build UNSTABLE
+                    ['Saucedemo_POM_Pattern', 'PracticeTest_POM_Pattern', 'OHRM_POM_Pattern'].each { p ->
+                        bat "if exist \"${p}\\test-results\\junit-results.xml\" del /q \"${p}\\test-results\\junit-results.xml\""
+                    }
+
+                    def projects = params.PROJECT == 'All Projects'
+                        ? ['Saucedemo_POM_Pattern', 'PracticeTest_POM_Pattern', 'OHRM_POM_Pattern']
+                        : [params.PROJECT]
+
+                    def testTasks = [:]
+                    projects.each { project ->
+                        testTasks[project] = {
+                            catchError(buildResult: 'UNSTABLE', stageResult: 'FAILURE') {
+                                dir(project) {
+                                    bat 'if not exist test-results mkdir test-results'
+                                    bat "set \"PLAYWRIGHT_JUNIT_OUTPUT_NAME=test-results/junit-results.xml\" && npx playwright test --project=${params.BROWSER} --reporter=junit,html"
+                                }
+                            }
+                        }
+                    }
+                    parallel testTasks
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                def reportScope = params.PROJECT == 'All Projects' ? '*' : params.PROJECT
+                // Scope globs to selected top-level project folders so Jenkins does not traverse node_modules or stale reports
+                junit allowEmptyResults: true, testResults: "${reportScope}/test-results/junit-results.xml"
+                archiveArtifacts artifacts: "${reportScope}/playwright-report/**", allowEmptyArchive: true
+            }
+        }
+    }
+}
